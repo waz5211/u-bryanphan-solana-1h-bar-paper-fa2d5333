@@ -54,6 +54,7 @@ interface Signal {
   r3: number;
   r8: number | null;
   r20: number | null;
+  aboveMean: boolean; // latest close above its trailing mean (up to 20 bars)
 }
 
 function signalFor(symbol: string, series: number[]): Signal | null {
@@ -74,7 +75,10 @@ function signalFor(symbol: string, series: number[]): Signal | null {
   // hourly noise is large, because stops and slippage bite harder.
   const vol = hourlyVol(series);
   const discount = 0.006 / (0.006 + vol);
+  const meanWindow = series.slice(-20);
+  const mean = meanWindow.reduce((a, b) => a + b, 0) / meanWindow.length;
   return {
+    aboveMean: series[series.length - 1]! > mean * 1.001,
     symbol,
     driftBps: driftPerHour * 10_000 * (0.5 + discount),
     r3: byLookback.get(3) ?? 0,
@@ -106,7 +110,7 @@ function targetWeights(state: BarsState): Map<string, number> {
   const exposureCap = breadth > 0.004 ? 0.72 : breadth > 0.001 ? 0.48 : 0;
 
   const candidates = signals
-    .filter((s) => s.driftBps > MIN_DRIFT_BPS_PER_HOUR && s.r3 > 0 && (s.r8 === null || s.r8 > 0.004))
+    .filter((s) => s.aboveMean && s.driftBps > MIN_DRIFT_BPS_PER_HOUR && s.r3 > 0 && (s.r8 === null || s.r8 > 0.004))
     // Do not catch a falling knife on a weak bounce.
     .filter((s) => !(s.r20 !== null && s.r20 < -0.03 && s.r3 < 0.005))
     .sort((a, b) => b.driftBps - a.driftBps || (a.symbol < b.symbol ? -1 : 1))
