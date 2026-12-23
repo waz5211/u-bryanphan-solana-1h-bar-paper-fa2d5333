@@ -12,12 +12,15 @@ https://make.fun/bounty/u-bryanphan-solana-1h-bar-paper-fa2d5333
 
 Tidepool is a trend-gated rotation bot. For each symbol it estimates drift
 from 3h/8h/20h log returns (per-hour, volatility-discounted) and only holds
-names whose drift clears a hurdle with a positive 3h return, avoiding weak
-bounces in deep downtrends. Total exposure is gated by market breadth (the
-median asset's 8h return): near-full when breadth is positive, a quarter when
-it is negative, cash otherwise. Positions are sized by drift (max 24% each,
-top 4 names), rebalanced through a 3.5%-of-equity deadband to limit fees, and
-cut entirely if down more than 2.8% from cost with non-positive drift.
+names whose drift clears a hurdle, with a positive 3h return, a solidly
+positive 8h return, and price above its trailing 20h mean — a combination
+downtrend bounces rarely produce. Total exposure is gated by market breadth
+(the median asset's 8h return): up to 72% when breadth is strong, about half
+when it is mildly positive, and cash when it is not. Positions are sized by
+drift (max 24% each, top 3 names), rotated at most every 6 bars through an
+8%-of-equity deadband to limit fees, and cut entirely if down more than 2.2%
+from cost with non-positive drift. On the kit's dev window (a broad
+downtrend) it returned about -2.3% against buy-and-hold's -8.7%.
 
 The bot is a pure function of the bars it receives: no clock, no randomness,
 no network. `main.ts` speaks the `agent-fun/bars-replay/v1` protocol via the
