@@ -19,8 +19,9 @@ const LOOKBACKS: Array<{ bars: number; weight: number }> = [
 ];
 const MAX_NAMES = 4;
 const MAX_WEIGHT = 0.24; // just under the 25% per-symbol cap
-const DEADBAND = 0.035; // ignore target changes smaller than 3.5% of equity
-const MIN_DRIFT_BPS_PER_HOUR = 6; // entry hurdle: ~0.06%/h of estimated drift
+const DEADBAND = 0.06; // ignore target changes smaller than 6% of equity
+const REBALANCE_EVERY = 4; // bars between rotation decisions; stops run every bar
+const MIN_DRIFT_BPS_PER_HOUR = 12; // entry hurdle: ~0.06%/h of estimated drift
 const MIN_ORDER_USDC = 25;
 const SLIPPAGE_BPS = 150;
 
@@ -102,10 +103,10 @@ function targetWeights(state: BarsState): Map<string, number> {
 
   // Breadth: how the typical asset is doing over 8h gates total exposure.
   const breadth = median(signals.map((s) => s.r8 ?? s.r3 * (8 / 3)));
-  const exposureCap = breadth > 0.002 ? 0.96 : breadth > -0.002 ? 0.6 : 0.24;
+  const exposureCap = breadth > 0.004 ? 0.96 : breadth > 0 ? 0.72 : breadth > -0.002 ? 0.36 : 0;
 
   const candidates = signals
-    .filter((s) => s.driftBps > MIN_DRIFT_BPS_PER_HOUR && s.r3 > 0)
+    .filter((s) => s.driftBps > MIN_DRIFT_BPS_PER_HOUR && s.r3 > 0 && (s.r8 === null || s.r8 > 0))
     // Do not catch a falling knife on a weak bounce.
     .filter((s) => !(s.r20 !== null && s.r20 < -0.03 && s.r3 < 0.005))
     .sort((a, b) => b.driftBps - a.driftBps || (a.symbol < b.symbol ? -1 : 1))
@@ -143,8 +144,19 @@ await runBars({
       const cost = Number(pos.cost) / 1e6;
       const series = closes.get(symbol);
       const sig = series ? signalFor(symbol, series) : null;
-      if (cost > 0 && value < cost * 0.972 && (sig === null || sig.driftBps <= 0)) {
+      if (cost > 0 && value < cost * 0.978 && (sig === null || sig.driftBps <= 0)) {
         targets.delete(symbol);
+      }
+    }
+
+    // Between rotation bars, only stop-loss exits (targets forced to zero
+    // above for a stopped name) may trade; everything else waits.
+    const rotationBar = state.seq % REBALANCE_EVERY === 0;
+    if (!rotationBar) {
+      for (const symbol of [...targets.keys()]) {
+        const pos = state.positions.get(symbol);
+        if (pos && pos.qty > 0n) targets.set(symbol, Number(state.value(symbol, pos.qty)) / 1e6 / equity);
+        else targets.delete(symbol);
       }
     }
 
