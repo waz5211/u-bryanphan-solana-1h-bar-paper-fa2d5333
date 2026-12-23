@@ -17,11 +17,11 @@ const LOOKBACKS: Array<{ bars: number; weight: number }> = [
   { bars: 8, weight: 0.3 },
   { bars: 20, weight: 0.2 },
 ];
-const MAX_NAMES = 4;
+const MAX_NAMES = 3;
 const MAX_WEIGHT = 0.24; // just under the 25% per-symbol cap
-const DEADBAND = 0.06; // ignore target changes smaller than 6% of equity
-const REBALANCE_EVERY = 4; // bars between rotation decisions; stops run every bar
-const MIN_DRIFT_BPS_PER_HOUR = 12; // entry hurdle: ~0.06%/h of estimated drift
+const DEADBAND = 0.08; // ignore target changes smaller than 6% of equity
+const REBALANCE_EVERY = 6; // bars between rotation decisions; stops run every bar
+const MIN_DRIFT_BPS_PER_HOUR = 18; // entry hurdle: ~0.06%/h of estimated drift
 const MIN_ORDER_USDC = 25;
 const SLIPPAGE_BPS = 150;
 
@@ -103,10 +103,10 @@ function targetWeights(state: BarsState): Map<string, number> {
 
   // Breadth: how the typical asset is doing over 8h gates total exposure.
   const breadth = median(signals.map((s) => s.r8 ?? s.r3 * (8 / 3)));
-  const exposureCap = breadth > 0.004 ? 0.96 : breadth > 0 ? 0.72 : breadth > -0.002 ? 0.36 : 0;
+  const exposureCap = breadth > 0.004 ? 0.72 : breadth > 0.001 ? 0.48 : 0;
 
   const candidates = signals
-    .filter((s) => s.driftBps > MIN_DRIFT_BPS_PER_HOUR && s.r3 > 0 && (s.r8 === null || s.r8 > 0))
+    .filter((s) => s.driftBps > MIN_DRIFT_BPS_PER_HOUR && s.r3 > 0 && (s.r8 === null || s.r8 > 0.004))
     // Do not catch a falling knife on a weak bounce.
     .filter((s) => !(s.r20 !== null && s.r20 < -0.03 && s.r3 < 0.005))
     .sort((a, b) => b.driftBps - a.driftBps || (a.symbol < b.symbol ? -1 : 1))
