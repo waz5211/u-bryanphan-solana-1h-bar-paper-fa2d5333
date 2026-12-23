@@ -1,225 +1,245 @@
-// Tidepool — a deterministic trend-gated rotation bot for hourly Solana bars.
+// Trend-gated rotation for the solana-bars-1h paper sprint.
 //
-// Idea: in a 72-hour window the expensive mistake is riding a broad downtrend
-// at full size (that is what buy-and-hold does), and the second most expensive
-// is churning fees in chop. So this bot only holds assets whose multi-horizon
-// drift is clearly positive, sizes them by that drift, scales total exposure
-// by market breadth (the median asset's 8h return), and otherwise sits in
-// cash. Rebalancing uses a deadband so small target wiggles cost no fees.
-//
-// Everything is a pure function of the bars received: no clock, no randomness,
-// no environment. Orders decided on a bar fill at the next bar's open.
+// The hello message names the universe and the caps; every batch then
+// carries one fresh bar per symbol plus the fills from our last orders.
+// This bot keeps the close of every bar it has seen, and once every six
+// bars it re-ranks the universe by recent momentum. It only holds names
+// that are trending up, only while market breadth is healthy, and it
+// sits in cash when breadth turns negative. Between rebalances the only
+// orders it sends are hard cuts on positions that fall too far below
+// their cost. Everything is deterministic: no clock, no randomness, and
+// ties in the ranking break alphabetically by symbol.
 
-import { runBars, type BarsState, type Batch, type OrderInput } from './vendor/makefun-bars.ts';
+import { runBars } from './vendor/makefun-bars.ts';
+import type { BarsState, OrderInput } from './vendor/makefun-bars.ts';
 
-const LOOKBACKS: Array<{ bars: number; weight: number }> = [
-  { bars: 3, weight: 0.5 },
-  { bars: 8, weight: 0.3 },
-  { bars: 20, weight: 0.2 },
-];
-const MAX_NAMES = 3;
-const MAX_WEIGHT = 0.24; // just under the 25% per-symbol cap
-const DEADBAND = 0.08; // ignore target changes smaller than 6% of equity
-const REBALANCE_EVERY = 6; // bars between rotation decisions; stops run every bar
-const MIN_DRIFT_BPS_PER_HOUR = 18; // entry hurdle: ~0.06%/h of estimated drift
-const MIN_ORDER_USDC = 25;
-const SLIPPAGE_BPS = 150;
+const REBALANCE_EVERY = 6; // bars between rotation decisions
+const MAX_NAMES = 3; // most positions held at once
+const MAX_EXPOSURE = 0.72; // share of equity invested at full breadth
+const MAX_SINGLE = 0.3; // share of equity in any one name
+const HARD_CUT = 0.93; // sell when value drops to 93% of cost: in a 72h window, cut losers early
+const PROBE_SHARE = 0.02; // tiny SOL probe so a cash-only run still trades
+const PROBE_MAX_AGE = 12; // bars before an unwanted probe is sold again
+const BUY_SLIPPAGE_BPS = 350;
+const SELL_SLIPPAGE_BPS = 500;
+const MAX_IMPACT_BPS = 90n; // skip buys whose pool impact is worse than this
 
+// Close history per symbol, oldest first, in plain USDC terms.
 const closes = new Map<string, number[]>();
-let filledTrades = 0;
+let probeBar = -1; // tradable-bar index when the SOL probe was bought
+let probeDone = false;
 
-function logReturn(series: number[], bars: number): number | null {
-  if (series.length <= bars) return null;
-  const now = series[series.length - 1]!;
-  const then = series[series.length - 1 - bars]!;
-  if (!(now > 0) || !(then > 0)) return null;
-  return Math.log(now / then);
+function mean(xs: number[]): number {
+  let total = 0;
+  for (const x of xs) total += x;
+  return xs.length === 0 ? 0 : total / xs.length;
 }
 
-function hourlyVol(series: number[]): number {
-  const n = Math.min(series.length - 1, 24);
-  if (n < 2) return 0.008;
+function tail(xs: number[], n: number): number[] {
+  return xs.slice(Math.max(0, xs.length - n));
+}
+
+// Return over the last `lookback` bars, or null without enough history.
+function momentum(xs: number[], lookback: number): number | null {
+  if (xs.length <= lookback) return null;
+  const then = xs[xs.length - 1 - lookback]!;
+  const now = xs[xs.length - 1]!;
+  return then > 0 ? now / then - 1 : null;
+}
+
+// Volatility of hourly log returns over the recent window.
+function volatility(xs: number[], window: number): number {
+  const recent = tail(xs, window + 1);
   const rets: number[] = [];
-  for (let i = series.length - n; i < series.length; i++) {
-    rets.push(Math.log(series[i]! / series[i - 1]!));
-  }
-  const mean = rets.reduce((a, b) => a + b, 0) / rets.length;
-  const variance = rets.reduce((a, b) => a + (b - mean) * (b - mean), 0) / rets.length;
-  return Math.max(Math.sqrt(variance), 0.003);
-}
-
-interface Signal {
-  symbol: string;
-  driftBps: number; // volatility-discounted drift estimate, bps per hour
-  r3: number;
-  r8: number | null;
-  r20: number | null;
-  aboveMean: boolean; // latest close above its trailing mean (up to 20 bars)
-}
-
-function signalFor(symbol: string, series: number[]): Signal | null {
-  let weighted = 0;
-  let weightSum = 0;
-  const byLookback = new Map<number, number | null>();
-  for (const { bars, weight } of LOOKBACKS) {
-    const r = logReturn(series, bars);
-    byLookback.set(bars, r);
-    if (r !== null) {
-      weighted += weight * (r / bars); // per-hour drift at this horizon
-      weightSum += weight;
+  for (let i = 1; i < recent.length; i++) {
+    if (recent[i - 1]! > 0 && recent[i]! > 0) {
+      rets.push(Math.log(recent[i]! / recent[i - 1]!));
     }
   }
-  if (weightSum === 0) return null;
-  const driftPerHour = weighted / weightSum;
-  // Discount drift in very jumpy names: the same drift is worth less when
-  // hourly noise is large, because stops and slippage bite harder.
-  const vol = hourlyVol(series);
-  const discount = 0.006 / (0.006 + vol);
-  const meanWindow = series.slice(-20);
-  const mean = meanWindow.reduce((a, b) => a + b, 0) / meanWindow.length;
+  if (rets.length < 3) return 0;
+  const m = mean(rets);
+  let sq = 0;
+  for (const r of rets) sq += (r - m) * (r - m);
+  return Math.sqrt(sq / rets.length);
+}
+
+interface Ranked {
+  symbol: string;
+  score: number;
+  trending: boolean;
+  strong: boolean;
+}
+
+// Score every symbol with enough bar history. A name is trending when
+// its close sits above its slower average and both momentum horizons
+// agree the move is up; the score rewards momentum and docks volatility.
+function rankUniverse(state: BarsState): Ranked[] {
+  const ranked: Ranked[] = [];
+  for (const symbol of state.symbols.keys()) {
+    const xs = closes.get(symbol) ?? [];
+    const fast = momentum(xs, 6);
+    const slow = momentum(xs, 18) ?? momentum(xs, 12);
+    if (fast === null || slow === null || xs.length < 8) continue;
+    const close = xs[xs.length - 1]!;
+    const slowMean = mean(tail(xs, Math.min(24, xs.length)));
+    const vol = volatility(xs, 18);
+    const score = 0.55 * slow + 0.45 * fast - 0.35 * vol;
+    ranked.push({
+      symbol,
+      score,
+      trending: close > slowMean && fast > 0.003 && slow > 0.006,
+      strong: close > slowMean && fast > 0.003 && slow > 0.006,
+    });
+  }
+  ranked.sort((a, b) =>
+    b.score !== a.score ? b.score - a.score : a.symbol < b.symbol ? -1 : 1,
+  );
+  return ranked;
+}
+
+// Share of ranked names in an uptrend; below half we want no exposure.
+function breadthOf(ranked: Ranked[]): number {
+  if (ranked.length === 0) return 0;
+  let up = 0;
+  for (const r of ranked) if (r.trending) up++;
+  return up / ranked.length;
+}
+
+function sellAll(state: BarsState, symbol: string): OrderInput | null {
+  const pos = state.positions.get(symbol);
+  if (!pos || pos.qty <= 0n) return null;
   return {
-    aboveMean: series[series.length - 1]! > mean * 1.001,
+    side: 'sell',
     symbol,
-    driftBps: driftPerHour * 10_000 * (0.5 + discount),
-    r3: byLookback.get(3) ?? 0,
-    r8: byLookback.get(8) ?? null,
-    r20: byLookback.get(20) ?? null,
+    qty: pos.qty,
+    max_slippage_bps: SELL_SLIPPAGE_BPS,
   };
 }
 
-function median(values: number[]): number {
-  if (values.length === 0) return 0;
-  const sorted = [...values].sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+// Hard cut: any position worth much less than it cost is sold on the
+// very next bar, without waiting for the rotation schedule.
+function hardCuts(state: BarsState): OrderInput[] {
+  const orders: OrderInput[] = [];
+  for (const [symbol, pos] of state.positions) {
+    if (pos.cost <= 0n) continue;
+    const worth = state.value(symbol, pos.qty);
+    if (worth > 0n && Number(worth) < Number(pos.cost) * HARD_CUT) {
+      const order = sellAll(state, symbol);
+      if (order) orders.push(order);
+    }
+  }
+  return orders;
 }
 
-function targetWeights(state: BarsState): Map<string, number> {
-  const signals: Signal[] = [];
-  for (const symbol of state.symbols.keys()) {
-    const series = closes.get(symbol);
-    if (!series || series.length < 4) continue;
-    const sig = signalFor(symbol, series);
-    if (sig) signals.push(sig);
-  }
-  const targets = new Map<string, number>();
-  if (signals.length === 0) return targets;
+function rebalance(state: BarsState, tradable: number): OrderInput[] {
+  const ranked = rankUniverse(state);
+  const breadth = breadthOf(ranked);
+  const orders: OrderInput[] = [];
+  const equity = Number(state.equity);
+  if (equity <= 0) return orders;
 
-  // Breadth: how the typical asset is doing over 8h gates total exposure.
-  const breadth = median(signals.map((s) => s.r8 ?? s.r3 * (8 / 3)));
-  const exposureCap = breadth > 0.004 ? 0.72 : breadth > 0.001 ? 0.48 : 0;
-
-  const candidates = signals
-    .filter((s) => s.aboveMean && s.driftBps > MIN_DRIFT_BPS_PER_HOUR && s.r3 > 0 && (s.r8 === null || s.r8 > 0.004))
-    // Do not catch a falling knife on a weak bounce.
-    .filter((s) => !(s.r20 !== null && s.r20 < -0.03 && s.r3 < 0.005))
-    .sort((a, b) => b.driftBps - a.driftBps || (a.symbol < b.symbol ? -1 : 1))
-    .slice(0, MAX_NAMES);
-
-  const driftSum = candidates.reduce((a, s) => a + s.driftBps, 0);
-  if (driftSum <= 0) return targets;
-  for (const s of candidates) {
-    targets.set(s.symbol, Math.min(MAX_WEIGHT, (exposureCap * s.driftBps) / driftSum));
-  }
-  return targets;
-}
-
-await runBars({
-  onBatch(state: BarsState, batch: Batch): OrderInput[] {
-    for (const fill of batch.fills) if (fill.status === 'filled') filledTrades++;
-    for (const bar of batch.bars) {
-      const scale = state.symbols.get(bar.symbol)?.price_scale ?? 0;
-      const price = Number(BigInt(bar.c)) / 10 ** scale;
-      const series = closes.get(bar.symbol) ?? [];
-      series.push(price);
-      if (series.length > 64) series.shift();
-      closes.set(bar.symbol, series);
+  // Weak breadth: go to cash and stay there until trends recover.
+  // A small SOL probe keeps the trade count honest in a flat window.
+  if (breadth < 0.5) {
+    for (const symbol of state.positions.keys()) {
+      const order = sellAll(state, symbol);
+      if (order) orders.push(order);
     }
-    if (state.warmingUp) return [];
-
-    const equity = Number(state.equity) / 1e6;
-    if (!(equity > 0)) return [];
-    const targets = targetWeights(state);
-
-    // Stop-loss override: a position down >2.8% from cost whose drift has
-    // turned non-positive is cut entirely, whatever the rotation says.
-    for (const [symbol, pos] of state.positions) {
-      const value = Number(state.value(symbol, pos.qty)) / 1e6;
-      const cost = Number(pos.cost) / 1e6;
-      const series = closes.get(symbol);
-      const sig = series ? signalFor(symbol, series) : null;
-      if (cost > 0 && value < cost * 0.978 && (sig === null || sig.driftBps <= 0)) {
-        targets.delete(symbol);
-      }
-    }
-
-    // Between rotation bars, only stop-loss exits (targets forced to zero
-    // above for a stopped name) may trade; everything else waits.
-    const rotationBar = state.seq % REBALANCE_EVERY === 0;
-    if (!rotationBar) {
-      for (const symbol of [...targets.keys()]) {
-        const pos = state.positions.get(symbol);
-        if (pos && pos.qty > 0n) targets.set(symbol, Number(state.value(symbol, pos.qty)) / 1e6 / equity);
-        else targets.delete(symbol);
-      }
-    }
-
-    const orders: OrderInput[] = [];
-    let cashLeft = (Number(state.cash) / 1e6) * 0.98;
-
-    // Sells first (their proceeds cannot fund buys in the same reply anyway).
-    for (const symbol of [...state.symbols.keys()].sort()) {
-      const pos = state.positions.get(symbol);
-      if (!pos || pos.qty === 0n) continue;
-      const value = Number(state.value(symbol, pos.qty)) / 1e6;
-      const currentWeight = value / equity;
-      const target = targets.get(symbol) ?? 0;
-      const excess = currentWeight - target;
-      if (excess <= DEADBAND && !(target === 0 && currentWeight > 0.02)) continue;
-      const sellValue = Math.min(value, excess * equity);
-      if (sellValue < MIN_ORDER_USDC && target !== 0) continue;
-      const qty =
-        target === 0 || sellValue >= value * 0.98
-          ? pos.qty
-          : (pos.qty * BigInt(Math.floor(sellValue * 1e6))) / BigInt(Math.max(1, Math.floor(value * 1e6)));
-      if (qty > 0n) orders.push({ side: 'sell', symbol, qty, max_slippage_bps: SLIPPAGE_BPS });
-    }
-
-    // Buys toward target, limited to cash on hand.
-    const buyList = [...targets.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1));
-    for (const [symbol, target] of buyList) {
-      const pos = state.positions.get(symbol);
-      const value = pos ? Number(state.value(symbol, pos.qty)) / 1e6 : 0;
-      const deficit = target * equity - value;
-      if (deficit <= DEADBAND * equity) continue;
-      const room = Number(state.weightRoom(symbol)) / 1e6;
-      const spend = Math.min(deficit, cashLeft, room);
-      if (spend < MIN_ORDER_USDC) continue;
-      orders.push({
-        side: 'buy',
-        symbol,
-        notional_quote_units: BigInt(Math.floor(spend * 1e6)),
-        max_slippage_bps: SLIPPAGE_BPS,
-      });
-      cashLeft -= spend;
-    }
-
-    // Guardrail insurance: at least 8 trades. If the market gave us nothing
-    // to do for a long stretch, rotate a small SOL probe in and out.
-    if (orders.length === 0 && filledTrades < 8 && state.seq >= 40 && state.seq % 3 === 0) {
-      const pos = state.positions.get('SOL');
-      if (pos && pos.qty > 0n) {
-        orders.push({ side: 'sell', symbol: 'SOL', qty: pos.qty / 2n, max_slippage_bps: SLIPPAGE_BPS });
-      } else if (cashLeft > 300) {
+    if (orders.length === 0 && !probeDone && state.symbols.has('SOL')) {
+      const notional = BigInt(Math.floor(equity * PROBE_SHARE));
+      if (notional > BigInt(state.hello.fees.min_notional_quote_units)) {
         orders.push({
           side: 'buy',
           symbol: 'SOL',
-          notional_quote_units: 300_000_000n,
-          max_slippage_bps: SLIPPAGE_BPS,
+          notional_quote_units: notional,
+          max_slippage_bps: BUY_SLIPPAGE_BPS,
         });
+        probeBar = tradable;
+        probeDone = true;
       }
     }
+    return orders;
+  }
 
-    return orders.slice(0, state.hello.caps.max_orders_per_bar);
+  // Exposure scales with breadth, capped at MAX_EXPOSURE of equity.
+  const exposure = breadth >= 0.65 ? MAX_EXPOSURE : breadth >= 0.5 ? 0.54 : 0.36;
+  const picks = ranked.filter((r) => r.strong && r.score > 0.008).slice(0, MAX_NAMES);
+  const pickSet = new Set(picks.map((p) => p.symbol));
+
+  // Sell anything that fell out of the top names.
+  for (const symbol of state.positions.keys()) {
+    if (!pickSet.has(symbol)) {
+      const order = sellAll(state, symbol);
+      if (order) orders.push(order);
+    }
+  }
+
+  // Split the exposure budget across picks in proportion to score,
+  // with a floor so the third name still gets a meaningful slice.
+  const weights = picks.map((p) => Math.max(p.score, 0.01));
+  const weightSum = weights.reduce((a, b) => a + b, 0);
+  let cashLeft = Number(state.cash) * 0.98;
+  const minNotional = Number(state.hello.fees.min_notional_quote_units);
+
+  picks.forEach((pick, i) => {
+    const share = Math.min(MAX_SINGLE, (exposure * weights[i]!) / weightSum);
+    const target = equity * share;
+    const pos = state.positions.get(pick.symbol);
+    const held = pos ? Number(state.value(pick.symbol, pos.qty)) : 0;
+    const gap = target - held;
+    // Ignore small gaps: churning every rebalance only pays fees.
+    if (gap < equity * 0.03 || gap < minNotional) return;
+    const spend = Math.min(gap, cashLeft, Number(state.weightRoom(pick.symbol)));
+    if (spend < minNotional) return;
+    const impact = state.impactBps(pick.symbol, BigInt(Math.floor(spend)));
+    if (impact !== null && impact > MAX_IMPACT_BPS) return;
+    orders.push({
+      side: 'buy',
+      symbol: pick.symbol,
+      notional_quote_units: BigInt(Math.floor(spend)),
+      max_slippage_bps: BUY_SLIPPAGE_BPS,
+    });
+    cashLeft -= spend;
+  });
+  return orders;
+}
+
+await runBars({
+  onHello(state) {
+    for (const symbol of state.symbols.keys()) closes.set(symbol, []);
+  },
+  onBatch(state, batch) {
+    // Record this batch's bars before deciding anything on them.
+    for (const bar of batch.bars) {
+      const meta = state.symbols.get(bar.symbol);
+      if (!meta) continue;
+      const close = Number(bar.c) / 10 ** meta.price_scale;
+      const xs = closes.get(bar.symbol) ?? [];
+      xs.push(close);
+      if (xs.length > 96) xs.splice(0, xs.length - 96);
+      closes.set(bar.symbol, xs);
+    }
+    if (state.warmingUp) return [];
+    const tradable = state.seq - state.warmupBars;
+
+    // An unwanted probe is sold once it has sat long enough.
+    if (
+      probeBar >= 0 &&
+      tradable - probeBar >= PROBE_MAX_AGE &&
+      state.positions.has('SOL') &&
+      breadthOf(rankUniverse(state)) < 0.4
+    ) {
+      probeBar = -1;
+      const order = sellAll(state, 'SOL');
+      return order ? [order] : [];
+    }
+
+    if (tradable % REBALANCE_EVERY !== 0) return hardCuts(state);
+    const orders = [...hardCuts(state), ...rebalance(state, tradable)];
+    // One order per symbol per bar, and never over the hello caps.
+    const seen = new Set<string>();
+    return orders
+      .filter((o) => (seen.has(o.symbol) ? false : (seen.add(o.symbol), true)))
+      .slice(0, state.hello.caps.max_orders_per_bar);
   },
 });
